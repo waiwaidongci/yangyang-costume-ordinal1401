@@ -3,8 +3,8 @@ import json
 
 from src.config import settings
 from src.database import pool
-from src.domain.contract import SAMPLE_FILE
-from src.domain.fixture import sample_rows
+from src.domain.contract import EXTERNAL_SAMPLE_FILE, SAMPLE_FILE
+from src.domain.fixture import external_old_rows, sample_rows
 from src.enums import Role
 from src.models import datasets, users
 from src.schemas.datasets import DatasetInput
@@ -16,11 +16,14 @@ def seed():
     if len(settings.demo_password) < 12:
         raise RuntimeError("Set DEMO_PASSWORD before seeding.")
     rows, checksum = prepare(DatasetInput(name=SAMPLE_FILE, rows=sample_rows()))
+    external_rows, external_checksum = prepare(
+        DatasetInput(name=EXTERNAL_SAMPLE_FILE, rows=external_old_rows()))
     with pool.connection() as conn:
         for role in Role:
             if users.by_username(conn, role.value) is None:
                 users.insert(conn, role.value, role.value, password_digest(settings.demo_password))
         datasets.insert(conn, SAMPLE_FILE, checksum, rows, None)
+        datasets.insert(conn, EXTERNAL_SAMPLE_FILE, external_checksum, external_rows, None)
         return conn.execute(
             "SELECT (SELECT count(*) FROM users) AS users, (SELECT count(*) FROM datasets) AS datasets"
         ).fetchone()

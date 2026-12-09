@@ -63,3 +63,11 @@ def finish(conn, run_id, claim_token, report, failure):
         lease_until=NULL, claim_token=NULL WHERE id=%s AND claim_token=%s AND state='running' RETURNING id""",
         (state, payload, failure, run_id, claim_token),
     ).fetchone()
+
+
+def update_report(conn, run_id, report):
+    """Replace the report of a succeeded, not-yet-issued run (late-record refresh)."""
+    return conn.execute(
+        "UPDATE runs SET report=%s WHERE id=%s AND state='succeeded' RETURNING id",
+        (Jsonb(report), run_id),
+    ).fetchone()

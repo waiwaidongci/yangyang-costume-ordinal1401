@@ -5,6 +5,7 @@ from src.database import pool
 from src.domain.contract import PRIMARY_OUTPUT, RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
+from src.models import handoffs as handoff_model
 from src.models import reviews, runs
 
 
@@ -14,8 +15,13 @@ def publication(run_id):
         if run is None:
             raise Problem(404, "run_missing", "Run was not found.")
         review = reviews.retrieve(conn, run_id)
+        issue = handoff_model.get_issue_by_run(conn, run_id)
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")
+    # Issued handoffs are frozen: late arrivals and later dispositions never
+    # mutate the published artifact.
+    if issue is not None and issue["payload"]:
+        return issue["payload"]
     return {
         "release_id": run_id,
         "resource": RESOURCE,
@@ -31,7 +37,7 @@ def publication(run_id):
 def render_csv(release):
     artifact = release["artifact"]
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=artifact["columns"])
+    writer = csv.DictWriter(buffer, fieldnames=artifact["columns"], extrasaction="ignore")
     writer.writeheader()
     for row in artifact["records"]:
         # Untrusted sample IDs and categories must not become spreadsheet formulas.

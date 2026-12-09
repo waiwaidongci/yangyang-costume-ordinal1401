@@ -10,6 +10,7 @@ WORKFLOW = '巡演退场后逐件登记破损，四位检视员使用有序归�
 DOWNSTREAM = '向手工案台交接逐级触发向量、修补工时与加急标识，按批检查罕见等级覆盖。'
 RESOURCE = 'costume-repair-intakes'
 SAMPLE_FILE = 'tour-wardrobe-mending-w17.csv'
+EXTERNAL_SAMPLE_FILE = 'tour-wardrobe-external-old-w18.csv'
 MIN_ROWS = 35
 
 

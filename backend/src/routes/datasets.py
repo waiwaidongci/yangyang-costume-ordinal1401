@@ -9,6 +9,7 @@ from src.enums import Role
 from src.errors import Problem
 from src.principal import current_user, require
 from src.schemas.datasets import DatasetDetail, DatasetInput, DatasetItem
+from src.schemas.stability import LateRecordsInput
 from src.services import datasets
 
 
@@ -34,3 +35,21 @@ def ingest(data: DatasetInput, user=Depends(require(Role.ANALYST))):
 @router.get("/{dataset_id}", response_model=DatasetDetail)
 def inspect(dataset_id: UUID, _user=Depends(current_user)):
     return datasets.detail(dataset_id)
+
+
+@router.get("/{dataset_id}/late-records")
+def list_late_records(dataset_id: UUID, _user=Depends(current_user)):
+    """Read back late-arrival batches and their idempotency keys."""
+    return datasets.list_late_arrivals(dataset_id)
+
+
+@router.post("/{dataset_id}/late-records", status_code=201)
+def append_late_records(
+    dataset_id: UUID,
+    data: LateRecordsInput,
+    user=Depends(require(Role.ANALYST)),
+):
+    """Append late records; issued handoffs stay frozen, unissued results refresh."""
+    if not write_allowed(f"late:{user['id']}", 30):
+        raise Problem(429, "late_records_limited", "Late-record quota reached.")
+    return datasets.append_late_records(dataset_id, data, user["id"])

@@ -6,7 +6,7 @@ from threading import Event
 from time import time
 
 import redis
-from psycopg import OperationalError
+from psycopg import Error as PsycopgError, OperationalError
 from psycopg_pool import PoolTimeout
 
 from src.cache import WAKE_LIST, client
@@ -45,8 +45,8 @@ def main():
                 tick()
                 if not processed:
                     idle()
-            except (OperationalError, PoolTimeout):
-                logger.warning("Database unavailable. Worker will retry.", exc_info=True)
+            except (OperationalError, PoolTimeout, PsycopgError):
+                logger.warning("Database unavailable or schema not ready. Worker will retry.", exc_info=True)
                 stop.wait(2)
     finally:
         heartbeat.unlink(missing_ok=True)

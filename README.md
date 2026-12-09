@@ -15,7 +15,9 @@
 │   │   ├── domain/            戏服工坊等级编码的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
 │   │   │   ├── algorithm.py   实现有序累积编码
-│   │   │   └── fixture.py     生成演示用的合成观测数据
+│   │   │   ├── stability.py   档位-实耗稳定性判定、倒挂识别、重定档与跨批裁决
+│   │   │   ├── decision.py    交接门槛（计数门槛叠加稳定性状态）
+│   │   │   └── fixture.py     生成演示用的合成观测数据（含 400 件外团旧衣倒挂批）
 │   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
 │   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
 │   │   ├── schemas/           校验数据集和计算任务的请求字段
@@ -51,7 +53,7 @@ curl --fail http://127.0.0.1:18270/api/workflow
 2. 值班员通过 `GET /api/costume-repair-intakes` 定位 `tour-wardrobe-mending-w17.csv`。自有批次通过 `POST /api/costume-repair-intakes` 以名称和 JSON 行导入。
 3. 通过 `POST /api/runs` 提交 `dataset_id` 及可选 `parameters`。重复请求复用 `Idempotency-Key`。
 4. 运行从 `queued` 进入 `running`，最终保存 `succeeded` 或 `failed`。使用 `GET /api/runs/{id}` 获取结果。该结果的 `handoff.review_ids` 列出待复核项。
-5. 审核员检查 有序累积编码 指标 `minimum_grade_count`。门槛为 ≥ 8，低质量输出只能拒绝。
+5. 审核员检查 有序累积编码 指标 `minimum_grade_count`。门槛为 ≥ 8，低质量输出只能拒绝。外团旧衣巡次还需查看 `report.handoff.stability`：若为 `inverted` 且存在未处置倒挂件，先经 `POST /api/runs/{id}/stability/disposition` 选择退出补查或按实耗重定档，批准接口会以 `409 stability_unresolved` 拦截未决批次（详见下文「稳定性判定与倒挂交接」）。
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
 7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
 
@@ -71,6 +73,46 @@ curl --fail http://127.0.0.1:18270/api/auth/login \
 参数 `mode=all|routine|review` 用于筛选，`limit` 和 `offset` 用于分页。可通过 `fields=id,damage_level` 选择交付字段。
 按 `condition_grade` 返回分组数量和复核数，可把 `group_totals` 中的键传给 `group` 取得组内分页。各组同时汇总 `stitch_minutes`。
 响应包含原始观测批次 SHA-256，便于下游追踪。
+
+## 稳定性判定与倒挂交接
+
+这一巡换用外团旧衣后，可能出现「重档实耗反而低于轻档」的**倒挂**：四个 `condition_grade` 档位和件数都正常，旧的 `minimum_grade_count ≥ 8` 计数门槛仍会整批放行。交接服务在每次计算时追加稳定性判定，把能用的档位保住，而不是让倒挂记录污染整批交接。
+
+判定规则（`src/domain/stability.py`，纯函数、确定性）：
+
+- 按 `ready < spot < stitch < rebuild` 比较相邻档 `stitch_minutes` 均值；高 dosage 档均值低于低档位超过「绝对 5 分钟且相对 10%」的余量时，记为一条材料性倒挂对。
+- 记录级倒挂以「越过该倒挂对两档均值中点」判定；未涉及任何倒挂对的档位记录保持 `aligned`，其原编码原样进入交接。
+- 重定档使用**本批实耗**的四分位带（25/50/75 分位）把 `stitch_minutes` 映射回 0–3 档，并重算三级累积向量与加急标识。
+- 每次运行的判定结果随作业落库：`handoff_assessments`（判定与裁决）、`handoff_items`（逐件结果）。每件都保留原编号依据 `original_condition_grade`、`original_damage_level`、`original_code`（如 `rebuild#3`）与 `original_vector`，可随时回读。
+
+倒挂记录有两条处置路径（分析员或审核员可操作）：
+
+- `exclude`：退出交接、进入补查范围；发布产物中剔除，但在稳定性记录里永久可查。
+- `regrade`：按本批实耗重定档；发布产物的主字段 `damage_level` 改为新档，同时保留 `original_damage_level` 等溯源列。
+- 另有 `keep`（显式保留原码）与 `reset`（回到待处置）。
+
+接口（均需登录；读接口三种角色均可，写接口需 analyst 或 reviewer）：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/runs/{id}/stability` | 稳定性结论、倒挂对、计数、跨批裁决与当前处置汇总；响应同时平铺引擎摘要字段 |
+| `GET /api/runs/{id}/stability/records` | 逐件回读，支持 `stability_flag=aligned\|inverted`、`disposition=pending\|exclude\|regrade\|keep`、`limit`（≤5000）、`offset` |
+| `POST /api/runs/{id}/stability/disposition` | 处置：`{"items":[{"record_id":"...","action":"exclude\|regrade\|keep\|reset"}]}`，或 `{"action":"regrade","record_ids":[...]}`（省略 id 时作用于全部待处置倒挂件）。`/stability/decide`、`/stability/resolve` 为同义别名 |
+| `GET /api/runs/{id}/stability/adjudication` | 交接服务结合历史批次与未发范围给出的新常态裁决 |
+| `POST /api/runs/{id}/handoff/issue` | 冻结并发放稳定性感知交接，支持 `Idempotency-Key`；重试返回同一 `issue_id`，不新增交接 |
+| `GET /api/runs/{id}/handoff/issue` | 回读已冻结的交接快照 |
+| `POST /api/costume-repair-intakes/{dataset_id}/late-records` | 晚到记录追加：`{"rows":[...Observation...],"arrival_key":"可选"}`；`arrival_key` 或缺省内容哈希保证重试幂等 |
+| `GET /api/costume-repair-intakes/{dataset_id}/late-records` | 回读晚到批次与幂等键 |
+
+放行与冻结语义：
+
+- 倒挂批仍有 `pending` 倒挂记录时，审核员 `PUT /api/runs/{id}/review` 批准会得到 `409 stability_unresolved`；全部倒挂件处置为终态后才可批准。稳定批不受影响，沿用原 `release_costume_repair_vectors` 动作。
+- 审核批准（或显式 issue）时生成 `handoff_issues` 不可变快照；此后 `GET /release`、`/release.csv`、`/release/wardrobe-codes` 一律读冻结快照。
+- 晚到记录到达后：**已发交接不动**（issue 或已 approve 的运行跳过刷新）；**未发结果更新**——对该批次下已成功且未发放的运行用合并后的行同 `run_id` 重算并 upsert 稳定性结果，不新增运行或交接；重复提交同一晚到内容只回放原结果。
+- 跨批裁决：若上一批出现同方向（重档实耗偏低）倒挂，且未发范围仍覆盖至少 2 个同特征批次、不少于 70 件，服务裁决为 `new_normal`（建议按本批实耗重定档）；否则裁决为 `isolated_anomaly`（建议倒挂件退出补查）。裁决的全部证据（上一批状态、未发批次数/件数、阈值）在 `adjudication.criteria` 中回读。
+- 性能：稳定性在计算时一次性预计算并落库，逐件表有 `(run_id, ordinal)` 等索引；同一批 400 件连续三次 `stability/records?limit=5000` 回读在本地栈均约 0.03 秒，远低于 2 秒预算。
+
+`SEED_DEMO=true` 时除 `tour-wardrobe-mending-w17.csv`（180 件单调基线）外，还装载确定性的 `tour-wardrobe-external-old-w18.csv`（400 件、四档各 100 件的材料性倒挂批，id 前缀 `ext-old-`），可直接用于演练上述流程。
 
 ## 观测与算法
 
